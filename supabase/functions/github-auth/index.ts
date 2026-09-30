@@ -1,5 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.39.3";
 import { decideReviewedState } from "./reviewedState.ts";
+import { decideTeamApproval, type TeamApprovalVerdict } from "./teamApproval.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1426,9 +1427,12 @@ function snapshotChanged(snap: SnapshotRow, item: GitHubSearchItem): boolean {
   );
 }
 
-interface TeamApprovalResult {
-  team_approval_required: boolean;
-}
+type TeamApprovalResult = TeamApprovalVerdict;
+
+const DEFAULT_TEAM_APPROVAL: TeamApprovalResult = {
+  team_approval_required: true,
+  latest_personal_request_at: null,
+};
 
 async function fetchTeamApprovalStatus(
   accessToken: string,
@@ -1438,6 +1442,11 @@ async function fetchTeamApprovalStatus(
 ): Promise<Record<number, TeamApprovalResult>> {
   const result: Record<number, TeamApprovalResult> = {};
   if (items.length === 0) return result;
+
+  const fillDefaults = () => {
+    for (const item of items) result[item.id] = DEFAULT_TEAM_APPROVAL;
+    return result;
+  };
 
   const prFragment = `
     reviewRequests(first: 50) {
@@ -1458,12 +1467,14 @@ async function fetchTeamApprovalStatus(
         }
       }
     }
-    timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], first: 100) {
+    timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 100) {
       nodes {
         ... on ReviewRequestedEvent {
+          createdAt
           requestedReviewer {
             __typename
             ... on Team { slug organization { login } }
+            ... on User { login }
           }
         }
       }
@@ -1491,111 +1502,76 @@ async function fetchTeamApprovalStatus(
 
     if (!resp.ok) {
       console.error("[fetchTeamApprovalStatus] graphql failed", resp.status);
-      for (const item of items) {
-        result[item.id] = { team_approval_required: true };
-      }
-      return result;
+      return fillDefaults();
     }
 
     const data = await resp.json();
-    if (!data || !data.data) {
-      for (const item of items) {
-        result[item.id] = { team_approval_required: true };
-      }
-      return result;
-    }
+    if (!data || !data.data) return fillDefaults();
 
     items.forEach((item, idx) => {
-      const node = data.data[`pr${idx}`];
-      const pr = node?.pullRequest;
-      if (!pr) {
-        result[item.id] = { team_approval_required: true };
-        return;
-      }
-
-      const loginLower = userLogin.toLowerCase();
-
-      const individuallyRequested = (pr.reviewRequests?.nodes || []).some(
-        (rr: { requestedReviewer?: { __typename?: string; login?: string } }) =>
-          rr.requestedReviewer?.__typename === "User" &&
-          rr.requestedReviewer?.login?.toLowerCase() === loginLower
-      );
-
-      const pendingTeamKeys = new Set<string>();
-      for (const rr of pr.reviewRequests?.nodes || []) {
-        const rev = rr.requestedReviewer;
-        if (rev?.__typename === "Team" && rev.slug && rev.organization?.login) {
-          const key = `${rev.organization.login.toLowerCase()}/${rev.slug.toLowerCase()}`;
-          pendingTeamKeys.add(key);
-        }
-      }
-
-      const everRequestedTeamKeys = new Set<string>(pendingTeamKeys);
-      for (const tl of pr.timelineItems?.nodes || []) {
-        const rev = tl?.requestedReviewer;
-        if (rev?.__typename === "Team" && rev.slug && rev.organization?.login) {
-          const key = `${rev.organization.login.toLowerCase()}/${rev.slug.toLowerCase()}`;
-          everRequestedTeamKeys.add(key);
-        }
-      }
-
-      const relevantTeams = new Set<string>();
-      for (const key of everRequestedTeamKeys) {
-        if (userTeamKeys.has(key)) relevantTeams.add(key);
-      }
-
-      const hasChangesRequested = (pr.latestReviews?.nodes || []).some(
-        (review: { state?: string }) => review.state === "CHANGES_REQUESTED"
-      );
-
-      // Only suppress the card when there is no active re-request aimed at the
-      // viewer. An individual re-request or a pending request to one of the
-      // viewer's own teams means the card must resurface regardless of whatever
-      // review state they (or anyone else) last submitted.
-      const hasActivePendingRequest =
-        individuallyRequested ||
-        [...relevantTeams].some((key) => pendingTeamKeys.has(key));
-
-      if (hasChangesRequested && !hasActivePendingRequest) {
-        result[item.id] = { team_approval_required: false };
-        return;
-      }
-
-      if (relevantTeams.size === 0) {
-        result[item.id] = { team_approval_required: true };
-        return;
-      }
-
-      const approvedTeamKeys = new Set<string>();
-      for (const review of pr.latestReviews?.nodes || []) {
-        if (review.state === "APPROVED") {
-          for (const behalf of review.onBehalfOf?.nodes || []) {
-            if (behalf.slug && behalf.organization?.login) {
-              const key = `${behalf.organization.login.toLowerCase()}/${behalf.slug.toLowerCase()}`;
-              approvedTeamKeys.add(key);
-            }
-          }
-        }
-      }
-
-      let anyUnapproved = false;
-      for (const teamKey of relevantTeams) {
-        if (!approvedTeamKeys.has(teamKey) && pendingTeamKeys.has(teamKey)) {
-          anyUnapproved = true;
-          break;
-        }
-      }
-
-      result[item.id] = { team_approval_required: anyUnapproved };
+      const pr = data.data[`pr${idx}`]?.pullRequest;
+      result[item.id] = decideTeamApproval(pr, userLogin, userTeamKeys);
     });
   } catch (err) {
     console.error("[fetchTeamApprovalStatus] error", err);
-    for (const item of items) {
-      result[item.id] = { team_approval_required: true };
-    }
+    return fillDefaults();
   }
 
   return result;
+}
+
+// A re-request doesn't invalidate the cached review_requests row, so use the
+// latest personal request seen by the approval query to move the timer forward.
+async function applyNewerRequestTimestamps(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  githubUserId: number,
+  items: GitHubSearchItem[],
+  approvalStatus: Record<number, TeamApprovalResult>,
+  knownTimestamps: Record<number, string>
+): Promise<Record<number, string>> {
+  const updated: Record<number, string> = {};
+  const candidates = items.filter(
+    (item) => approvalStatus[item.id]?.latest_personal_request_at
+  );
+  if (candidates.length === 0) return updated;
+
+  const missingIds = candidates
+    .filter((item) => !knownTimestamps[item.id])
+    .map((item) => item.id);
+  const current: Record<number, string> = { ...knownTimestamps };
+  if (missingIds.length > 0) {
+    const { data: cached, error } = await supabase
+      .from("review_requests")
+      .select("pr_id, review_requested_at")
+      .eq("github_user_id", githubUserId)
+      .in("pr_id", missingIds);
+    if (error) {
+      console.error("[applyNewerRequestTimestamps] cache read failed", error);
+      return updated;
+    }
+    for (const row of cached || []) current[row.pr_id] = row.review_requested_at;
+  }
+
+  for (const item of candidates) {
+    const latest = approvalStatus[item.id].latest_personal_request_at as string;
+    const existing = current[item.id];
+    if (!existing || Date.parse(latest) <= Date.parse(existing)) continue;
+    updated[item.id] = latest;
+    const { error } = await supabase.from("review_requests").upsert(
+      {
+        github_user_id: githubUserId,
+        pr_id: item.id,
+        pr_number: item.number,
+        repo_full_name: item.repository_url.split("/").slice(-2).join("/"),
+        review_requested_at: latest,
+        is_fallback_timestamp: false,
+      },
+      { onConflict: "github_user_id,pr_id" }
+    );
+    if (error) console.error("[applyNewerRequestTimestamps] upsert failed", error);
+  }
+
+  return updated;
 }
 
 interface GitHubReview {
@@ -2558,8 +2534,17 @@ Deno.serve(async (req: Request) => {
           : Promise.resolve({} as Record<number, TeamApprovalResult>),
       ]);
 
-      const reviewTimestamps: Record<number, string> = timestampsResult;
       const approvalStatus = approvalStatusResult;
+      const reviewTimestamps: Record<number, string> = {
+        ...timestampsResult,
+        ...(await applyNewerRequestTimestamps(
+          supabase,
+          user.github_user_id,
+          reviewReqItems,
+          approvalStatus,
+          timestampsResult
+        )),
+      };
 
       for (const item of reviewReqItems as Array<
         GitHubSearchItem & { team_approval_required?: boolean }
@@ -3298,6 +3283,16 @@ Deno.serve(async (req: Request) => {
           applyApproval(item);
           updatedItems.push(item as GitHubSearchItem);
         }
+        Object.assign(
+          newReviewTimestamps,
+          await applyNewerRequestTimestamps(
+            supabase,
+            user.github_user_id,
+            itemsNeedingApproval,
+            approvalStatus,
+            newReviewTimestamps
+          )
+        );
       }
 
       const visibleIds = (freshItems as GitHubSearchItem[]).map((it) => it.id);
