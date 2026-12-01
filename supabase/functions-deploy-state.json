@@ -1,0 +1,9 @@
+{
+  "projectId": "64839174",
+  "functions": {
+    "github-auth": {
+      "hasChanged": false,
+      "hash": "9968751f626a144f84492ea0f3198d6a105388714b2f2bdeed657bdc8897fc88"
+    }
+  }
+}

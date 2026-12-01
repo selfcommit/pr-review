@@ -42,10 +42,24 @@ function buildErrorUrl(
   return `${appUrl}/#auth_error=${encodeURIComponent(message)}&auth_error_code=${encodeURIComponent(code)}`;
 }
 
+const DB_REQUEST_TIMEOUT_MS = 30_000;
+const SIGN_IN_GITHUB_TIMEOUT_MS = 15_000;
+
+function fetchWithTimeout(timeoutMs: number) {
+  return (input: RequestInfo | URL, init?: RequestInit) =>
+    fetch(input, {
+      ...init,
+      signal: init?.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
+    });
+}
+
 function getSupabaseAdmin() {
   return createClient(
     Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    { global: { fetch: fetchWithTimeout(DB_REQUEST_TIMEOUT_MS) } }
   );
 }
 
@@ -64,7 +78,7 @@ async function fetchUserOrgs(accessToken: string): Promise<OrgInfo[]> {
 
   const orgsResp = await fetch(
     "https://api.github.com/user/orgs?per_page=100",
-    { headers }
+    { headers, signal: AbortSignal.timeout(SIGN_IN_GITHUB_TIMEOUT_MS) }
   );
 
   if (!orgsResp.ok) {
@@ -230,15 +244,17 @@ async function syncUserAndOrgs(
 ) {
   const supabase = getSupabaseAdmin();
 
-  const { data: existingUser } = await supabase
+  const { data: existingUser, error: existingUserError } = await supabase
     .from("app_users")
     .select("session_token")
     .eq("github_user_id", userId)
     .maybeSingle();
 
+  if (existingUserError) throw new Error(existingUserError.message);
+
   const sessionToken = existingUser?.session_token || crypto.randomUUID();
 
-  await supabase.from("app_users").upsert(
+  const { error: upsertError } = await supabase.from("app_users").upsert(
     {
       github_user_id: userId,
       login,
@@ -253,16 +269,19 @@ async function syncUserAndOrgs(
     { onConflict: "github_user_id" }
   );
 
-  for (const org of orgs) {
+  if (upsertError) throw new Error(upsertError.message);
+
+  if (orgs.length > 0) {
+    const syncedAt = new Date().toISOString();
     await supabase.from("user_orgs").upsert(
-      {
+      orgs.map((org) => ({
         github_user_id: userId,
         org_login: org.login,
         org_id: org.id,
         org_avatar_url: org.avatar_url,
         role: org.role,
-        last_synced_at: new Date().toISOString(),
-      },
+        last_synced_at: syncedAt,
+      })),
       { onConflict: "github_user_id,org_login" }
     );
   }
@@ -278,8 +297,11 @@ async function syncUserAndOrgs(
       (e: { org_login: string }) =>
         !orgLogins.includes(e.org_login.toLowerCase())
     );
-    for (const r of toRemove) {
-      await supabase.from("user_orgs").delete().eq("id", r.id);
+    if (toRemove.length > 0) {
+      await supabase
+        .from("user_orgs")
+        .delete()
+        .in("id", toRemove.map((r: { id: string }) => r.id));
     }
   }
 
@@ -2129,107 +2151,123 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      const tokenResponse = await fetch(
-        "https://github.com/login/oauth/access_token",
-        {
-          method: "POST",
+      try {
+        const tokenResponse = await fetch(
+          "https://github.com/login/oauth/access_token",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              client_id: clientId,
+              client_secret: clientSecret,
+              code,
+            }),
+          }
+        );
+
+        const tokenData = await tokenResponse.json();
+
+        if (tokenData.error) {
+          let msg: string;
+          if (tokenData.error === "bad_verification_code") {
+            msg = "The authorization code expired or has already been used.";
+          } else {
+            msg = tokenData.error_description || tokenData.error;
+          }
+          return redirectResponse(buildErrorUrl(appUrl, tokenData.error, msg));
+        }
+
+        const userResponse = await fetch("https://api.github.com/user", {
           headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
+            Authorization: `Bearer ${tokenData.access_token}`,
+            Accept: "application/vnd.github.v3+json",
           },
-          body: JSON.stringify({
-            client_id: clientId,
-            client_secret: clientSecret,
-            code,
-          }),
+          signal: AbortSignal.timeout(SIGN_IN_GITHUB_TIMEOUT_MS),
+        });
+
+        if (!userResponse.ok) {
+          return redirectResponse(
+            buildErrorUrl(
+              appUrl,
+              "user_fetch_failed",
+              `Failed to retrieve your GitHub profile (HTTP ${userResponse.status}).`
+            )
+          );
         }
-      );
 
-      const tokenData = await tokenResponse.json();
-
-      if (tokenData.error) {
-        let msg: string;
-        if (tokenData.error === "bad_verification_code") {
-          msg = "The authorization code expired or has already been used.";
-        } else {
-          msg = tokenData.error_description || tokenData.error;
+        const userData = await userResponse.json();
+        if (userData.message) {
+          return redirectResponse(
+            buildErrorUrl(
+              appUrl,
+              "user_fetch_error",
+              `Failed to retrieve profile: ${userData.message}`
+            )
+          );
         }
-        return redirectResponse(buildErrorUrl(appUrl, tokenData.error, msg));
-      }
 
-      const userResponse = await fetch("https://api.github.com/user", {
-        headers: {
-          Authorization: `Bearer ${tokenData.access_token}`,
-          Accept: "application/vnd.github.v3+json",
-        },
-      });
+        const grantedScopes = tokenData.scope || null;
+        console.log(`[callback] Token scopes granted: ${grantedScopes || "(none)"}`);
 
-      if (!userResponse.ok) {
+        const orgs = await fetchUserOrgs(tokenData.access_token);
+
+        const sessionToken = await syncUserAndOrgs(
+          userData.id,
+          userData.login,
+          userData.name,
+          userData.avatar_url,
+          userData.email,
+          tokenData.access_token,
+          grantedScopes,
+          orgs
+        );
+
+        const supabaseForCallback = getSupabaseAdmin();
+        ensureUserTeamsFresh(
+          supabaseForCallback,
+          userData.id,
+          tokenData.access_token,
+          null
+        );
+
+        const { data: adminRow } = await supabaseForCallback
+          .from("app_users")
+          .select("is_admin")
+          .eq("github_user_id", userData.id)
+          .maybeSingle();
+
+        const user = {
+          id: userData.id,
+          login: userData.login,
+          name: userData.name,
+          avatar_url: userData.avatar_url,
+          is_admin: !!adminRow?.is_admin,
+        };
+
+        const params = new URLSearchParams({
+          session_token: sessionToken,
+          user: JSON.stringify(user),
+          state: state || "",
+        });
+
+        return redirectResponse(`${appUrl}/#${params.toString()}`);
+      } catch (err) {
+        console.error("[callback] sign-in failed:", err);
+        const timedOut = err instanceof DOMException &&
+          (err.name === "TimeoutError" || err.name === "AbortError");
         return redirectResponse(
           buildErrorUrl(
             appUrl,
-            "user_fetch_failed",
-            `Failed to retrieve your GitHub profile (HTTP ${userResponse.status}).`
+            timedOut ? "sign_in_timeout" : "sign_in_failed",
+            timedOut
+              ? "GitHub or our servers took too long to respond. Please try signing in again."
+              : "Something went wrong while signing you in. Please try again."
           )
         );
       }
-
-      const userData = await userResponse.json();
-      if (userData.message) {
-        return redirectResponse(
-          buildErrorUrl(
-            appUrl,
-            "user_fetch_error",
-            `Failed to retrieve profile: ${userData.message}`
-          )
-        );
-      }
-
-      const grantedScopes = tokenData.scope || null;
-      console.log(`[callback] Token scopes granted: ${grantedScopes || "(none)"}`);
-
-      const orgs = await fetchUserOrgs(tokenData.access_token);
-
-      const sessionToken = await syncUserAndOrgs(
-        userData.id,
-        userData.login,
-        userData.name,
-        userData.avatar_url,
-        userData.email,
-        tokenData.access_token,
-        grantedScopes,
-        orgs
-      );
-
-      const supabaseForCallback = getSupabaseAdmin();
-      ensureUserTeamsFresh(
-        supabaseForCallback,
-        userData.id,
-        tokenData.access_token,
-        null
-      );
-
-      const { data: adminRow } = await supabaseForCallback
-        .from("app_users")
-        .select("is_admin")
-        .eq("github_user_id", userData.id)
-        .maybeSingle();
-
-      const user = {
-        id: userData.id,
-        login: userData.login,
-        name: userData.name,
-        avatar_url: userData.avatar_url,
-        is_admin: !!adminRow?.is_admin,
-      };
-
-      const params = new URLSearchParams({
-        session_token: sessionToken,
-        user: JSON.stringify(user),
-        state: state || "",
-      });
-
-      return redirectResponse(`${appUrl}/#${params.toString()}`);
     }
 
     if (path === "orgs") {
