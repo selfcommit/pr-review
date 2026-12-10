@@ -10,7 +10,8 @@ body {
     sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  background: linear-gradient(135deg, #052e16 0%, #14532d 35%, #7f1d1d 65%, #450a0a 100%);
+  background-attachment: fixed;
   color: #e2e8f0;
   min-height: 100vh;
   padding-top: env(safe-area-inset-top);
